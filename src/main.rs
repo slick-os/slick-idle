@@ -401,5 +401,95 @@ fn main() {
         );
     }
 
+    // Low-battery notification monitor (checks every 30s)
+    start_battery_monitor();
+
     main_loop.run();
+}
+
+fn read_battery() -> Option<(u8, bool)> {
+    let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("BAT") {
+            continue;
+        }
+        let path = entry.path();
+        let cap = fs::read_to_string(path.join("capacity"))
+            .ok()?
+            .trim()
+            .parse::<u8>()
+            .ok()?;
+        let status = fs::read_to_string(path.join("status"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let discharging = status.eq_ignore_ascii_case("Discharging");
+        return Some((cap, discharging));
+    }
+    None
+}
+
+fn send_battery_notification(summary: &str, body: &str, urgency: u8) {
+    use glib::prelude::ToVariant;
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return;
+    };
+    let hints = glib::VariantDict::new(None);
+    hints.insert("urgency", urgency);
+    let hints_v = hints.end();
+    let params = (
+        "SlickOS Power",
+        0u32,
+        "battery-low-symbolic",
+        summary,
+        body,
+        Vec::<&str>::new(),
+        hints_v,
+        6000i32,
+    );
+    let _ = bus.call_sync(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        Some(&params.to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        2000,
+        gio::Cancellable::NONE,
+    );
+}
+
+fn start_battery_monitor() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let warned_20 = Rc::new(Cell::new(false));
+    let warned_10 = Rc::new(Cell::new(false));
+
+    glib::timeout_add_seconds_local(30, move || {
+        if let Some((pct, discharging)) = read_battery() {
+            if !discharging || pct > 25 {
+                warned_20.set(false);
+                warned_10.set(false);
+            } else if pct <= 10 && !warned_10.get() {
+                warned_10.set(true);
+                warned_20.set(true);
+                send_battery_notification(
+                    "Critical Battery",
+                    &format!("{pct}% remaining — plug in your charger now."),
+                    2,
+                );
+            } else if pct <= 20 && !warned_20.get() {
+                warned_20.set(true);
+                send_battery_notification(
+                    "Low Battery",
+                    &format!("{pct}% remaining — consider plugging in your charger."),
+                    1,
+                );
+            }
+        }
+        glib::ControlFlow::Continue
+    });
 }
